@@ -26,13 +26,13 @@ async function getQuoteExample() {
 
     console.log('✅ Quote received:');
     console.log(`  Swap possible: ${quote.swap_is_possible}`);
-    
+
     if (quote.swap_is_possible && quote.out_amount) {
       console.log(`  Input amount: ${DedustUtils.formatAmount(quote.in_amount!, 9)} TON`);
       console.log(`  Expected output: ${DedustUtils.formatAmount(quote.out_amount, 9)} SCALE`);
       console.log(`  Improvement over direct swap: ${DedustUtils.formatAmount(quote.improvement!, 9)} SCALE`);
       console.log(`  Number of routes: ${quote.swap_data?.routes?.length || 0}`);
-      
+
       // Display route information
       if (quote.display_data && quote.display_data.length > 0) {
         console.log('\n📊 Route details:');
@@ -56,7 +56,7 @@ async function getQuoteExample() {
         }
       }
       console.log(`\n💰 Estimated network fee: ${DedustUtils.formatAmount(totalNetworkFee, 9)} TON`);
-      
+
     } else {
       console.log('❌ Swap not possible with current parameters');
       console.log('Try adjusting slippage, max_splits, or other parameters');
@@ -70,9 +70,9 @@ async function getQuoteExample() {
 // Different token pairs to try
 async function multipleQuotesExample() {
   console.log('\n🔄 Testing multiple token pairs...\n');
-  
+
   const client = new DedustRouterV2Client();
-  
+
   const tokenPairs = [
     {
       name: 'TON → USDT',
@@ -84,7 +84,7 @@ async function multipleQuotesExample() {
     },
     {
       name: 'TON → SCALE',
-      in_minter: 'native', 
+      in_minter: 'native',
       out_minter: 'EQBlqsm144Dq6SjbPI4jjZvA1hqTIP3CvHovbIfW_t-SCALE',
       amount: '5.0',
       in_decimals: 9,
@@ -95,7 +95,7 @@ async function multipleQuotesExample() {
   for (const pair of tokenPairs) {
     try {
       console.log(`📊 Getting quote for ${pair.name}...`);
-      
+
       const quote = await client.getQuote({
         in_minter: pair.in_minter,
         out_minter: pair.out_minter,
@@ -112,11 +112,11 @@ async function multipleQuotesExample() {
       } else {
         console.log(`  ❌ Not possible`);
       }
-      
+
     } catch (error) {
       console.log(`  ❌ Error: ${error instanceof Error ? error.message : error}`);
     }
-    
+
     console.log('');
   }
 }

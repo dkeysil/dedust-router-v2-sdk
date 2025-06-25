@@ -1,11 +1,11 @@
-import { 
-  TonClient, 
-  WalletContractV4, 
-  internal, 
-  fromNano, 
+import {
+  TonClient,
+  WalletContractV4,
+  internal,
+  fromNano,
   toNano,
   Cell,
-  beginCell 
+  beginCell
 } from '@ton/ton';
 import { mnemonicToPrivateKey, mnemonicValidate } from '@ton/crypto';
 import { DedustRouterV2Client, DedustUtils } from '../src';
@@ -19,10 +19,88 @@ import { DedustRouterV2Client, DedustUtils } from '../src';
  * 3. Building and sending swap transaction to TON blockchain
  */
 
+// Create a retryable TON client wrapper
+class RetryableTonClient {
+  private client: TonClient;
+  private maxRetries: number;
+  private baseDelay: number;
+
+  constructor(endpoint: string, params?: { apiKey?: string; timeout?: number; maxRetries?: number; baseDelay?: number }) {
+    this.client = new TonClient({
+      endpoint: endpoint,
+      apiKey: params?.apiKey
+    });
+    this.maxRetries = params?.maxRetries || 3;
+    this.baseDelay = params?.baseDelay || 1000;
+  }
+
+  private async retryWrapper<T>(operation: () => Promise<T>): Promise<T> {
+    let lastError: any;
+
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      try {
+        return await operation();
+      } catch (error: any) {
+        lastError = error;
+
+        // Check if it's a rate limit error (429) or temporary server error (5xx)
+        const isRetryable = error?.response?.status === 429 ||
+          (error?.response?.status >= 500 && error?.response?.status < 600) ||
+          error?.code === 'ECONNRESET' ||
+          error?.code === 'ETIMEDOUT' ||
+          error?.message?.includes('Ratelimit exceed') ||
+          error?.message?.includes('Too Many Requests');
+
+        if (!isRetryable || attempt === this.maxRetries) {
+          throw error;
+        }
+
+        // Exponential backoff with jitter
+        const delay = this.baseDelay * Math.pow(2, attempt) + Math.random() * 1000;
+        console.log(`⏳ Request failed (${error?.response?.status || error?.code || 'unknown'}), retrying in ${Math.round(delay)}ms... (attempt ${attempt + 1}/${this.maxRetries})`);
+
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+
+    throw lastError;
+  }
+
+  // Wrap the open method to return a retryable contract
+  open(contract: any) {
+    const originalContract = this.client.open(contract);
+
+    // Create a proxy that wraps async methods with retry logic
+    const retryableContract = {} as any;
+
+    // Copy all properties from the original contract
+    Object.setPrototypeOf(retryableContract, Object.getPrototypeOf(originalContract));
+    Object.getOwnPropertyNames(originalContract).forEach(prop => {
+      const descriptor = Object.getOwnPropertyDescriptor(originalContract, prop);
+      if (descriptor) {
+        Object.defineProperty(retryableContract, prop, descriptor);
+      }
+    });
+
+    // Override async methods with retry wrappers
+    const methodsToWrap = ['getBalance', 'getSeqno', 'send', 'getAddress'];
+    methodsToWrap.forEach(methodName => {
+      if (originalContract[methodName] && typeof originalContract[methodName] === 'function') {
+        retryableContract[methodName] = (...args: any[]) => {
+          return this.retryWrapper(() => originalContract[methodName](...args));
+        };
+      }
+    });
+
+    return retryableContract;
+  }
+}
+
+
 interface SwapConfig {
   // Wallet configuration
   seedPhrase: string[];
-  
+
   // Swap parameters
   fromToken: string;        // 'native' for TON or jetton address
   toToken: string;          // jetton address
@@ -30,24 +108,29 @@ interface SwapConfig {
   fromDecimals: number;     // decimals for from token
   toDecimals: number;       // decimals for to token
   slippagePercent: number;  // slippage in percent (e.g., 1 for 1%)
-  
+
   // Network configuration
   endpoint?: string;        // TON API endpoint (optional)
   apiKey?: string;         // TON API key (optional)
 }
 
 class DedustSwapExample {
-  private tonClient: TonClient;
+  private tonClient: RetryableTonClient;
   private dedustClient: DedustRouterV2Client;
   private wallet: any;
   private walletContract: any;
 
   constructor(config: SwapConfig) {
-    // Initialize TON client
-    this.tonClient = new TonClient({
-      endpoint: config.endpoint || 'https://toncenter.com/api/v2/jsonRPC',
-      apiKey: config.apiKey
-    });
+    // Initialize TON client with retry logic
+    this.tonClient = new RetryableTonClient(
+      config.endpoint || 'https://toncenter.com/api/v2/jsonRPC',
+      {
+        apiKey: config.apiKey,
+        timeout: 30000,
+        maxRetries: 3,
+        baseDelay: 1000
+      }
+    );
 
     // Initialize DeDust client
     this.dedustClient = new DedustRouterV2Client();
@@ -55,7 +138,7 @@ class DedustSwapExample {
 
   async initializeWallet(seedPhrase: string[]): Promise<void> {
     console.log('🔐 Initializing wallet from seed phrase...');
-    
+
     // Validate seed phrase
     const isValid = await mnemonicValidate(seedPhrase);
     if (!isValid) {
@@ -64,7 +147,7 @@ class DedustSwapExample {
 
     // Generate key pair from seed phrase
     const keyPair = await mnemonicToPrivateKey(seedPhrase);
-    
+
     // Create wallet contract
     this.wallet = WalletContractV4.create({
       workchain: 0,
@@ -75,7 +158,7 @@ class DedustSwapExample {
     this.walletContract = this.tonClient.open(this.wallet);
 
     console.log(`✅ Wallet initialized: ${this.wallet.address.toString()}`);
-    
+
     // Check wallet balance
     const balance = await this.walletContract.getBalance();
     console.log(`💰 Wallet balance: ${fromNano(balance)} TON`);
@@ -87,7 +170,7 @@ class DedustSwapExample {
 
   async getSwapQuote(config: SwapConfig): Promise<any> {
     console.log('📊 Getting swap quote...');
-    
+
     const amount = DedustUtils.parseAmount(config.amount, config.fromDecimals);
     const slippageBps = DedustUtils.percentToBps(config.slippagePercent);
 
@@ -137,9 +220,9 @@ class DedustSwapExample {
     };
 
     const swapResponse = await this.dedustClient.buildSwap(swapRequest);
-    
+
     console.log(`✅ Swap transaction built with ${swapResponse.transactions.length} transaction(s)`);
-    
+
     return swapResponse;
   }
 
@@ -157,7 +240,7 @@ class DedustSwapExample {
     const messages = swapResponse.transactions.map((tx: any) => {
       return internal({
         to: tx.address,
-        value: tx.amount,
+        value: fromNano(tx.amount), // Convert amount to nanotons using toNano helper
         body: Cell.fromBase64(tx.payload)
       });
     });
@@ -176,7 +259,7 @@ class DedustSwapExample {
 
     console.log('✅ Transaction sent successfully!');
     console.log(`Transaction will be processed in the next few blocks.`);
-    
+
     // Wait for confirmation
     console.log('⏳ Waiting for transaction confirmation...');
     await this.waitForTransaction(seqno);
@@ -184,7 +267,7 @@ class DedustSwapExample {
 
   private async waitForTransaction(seqno: number, maxWait: number = 60000): Promise<void> {
     const startTime = Date.now();
-    
+
     while (Date.now() - startTime < maxWait) {
       try {
         const currentSeqno = await this.walletContract.getSeqno();
@@ -195,10 +278,10 @@ class DedustSwapExample {
       } catch (error) {
         console.log('⏳ Still waiting for confirmation...');
       }
-      
+
       await new Promise(resolve => setTimeout(resolve, 3000));
     }
-    
+
     console.log('⚠️  Transaction confirmation timeout. Check blockchain explorer.');
   }
 
@@ -223,7 +306,7 @@ class DedustSwapExample {
       console.log('');
 
       console.log('🎉 Swap completed successfully!');
-      
+
       // Show final balance
       const finalBalance = await this.walletContract.getBalance();
       console.log(`💰 Final wallet balance: ${fromNano(finalBalance)} TON`);

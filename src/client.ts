@@ -45,7 +45,7 @@ export class DedustRouterV2Client {
       if (!response.ok) {
         const errorText = await response.text();
         let errorMessage: string;
-        
+
         try {
           const errorData = JSON.parse(errorText);
           errorMessage = errorData.message || errorData.error || errorText;
@@ -56,17 +56,17 @@ export class DedustRouterV2Client {
         throw new Error(errorMessage);
       }
 
-      return await response.json();
+      return await response.json() as T;
     } catch (error) {
       clearTimeout(timeoutId);
-      
+
       if (error instanceof Error) {
         if (error.name === 'AbortError') {
           throw new Error(`Request timeout after ${this.timeout}ms`);
         }
         throw error;
       }
-      
+
       throw new Error('Unknown error occurred');
     }
   }
