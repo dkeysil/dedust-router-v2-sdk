@@ -1,0 +1,30 @@
+{
+  "name": "dedust-router-v2-examples",
+  "version": "1.0.0",
+  "description": "Examples for DeDust Router v2 SDK",
+  "main": "e2e-swap.js",
+  "scripts": {
+    "quote": "ts-node simple-quote.ts",
+    "swap": "ts-node e2e-swap.ts",
+    "build": "tsc",
+    "start": "node dist/e2e-swap.js"
+  },
+  "dependencies": {
+    "@ton/ton": "^13.9.0",
+    "@ton/crypto": "^3.2.0",
+    "dedust-router-v2-sdk": "file:.."
+  },
+  "devDependencies": {
+    "@types/node": "^20.9.0",
+    "ts-node": "^10.9.1",
+    "typescript": "^5.2.2"
+  },
+  "keywords": [
+    "dedust",
+    "ton",
+    "swap",
+    "example"
+  ],
+  "author": "DeDust",
+  "license": "MIT"
+}

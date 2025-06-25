@@ -1,0 +1,359 @@
+openapi: "3.0.3"
+info:
+  title: DeDust Router v2
+  description: >-
+    DeDust Router v2 is an advanced routing technology for the TON blockchain.
+    It aggregates liquidity across multiple pools and DeFi protocols to
+    provide the best swap rates by splitting user input across different
+    liquidity sources.
+  version: 0.1.0
+servers:
+  - url: https://api-mainnet.dedust.io/v1/router
+    description: Production Mainnet
+paths:
+  /quote:
+    post:
+      operationId: quote
+      summary: Returns a quote for swapping between two assets
+      description: >-
+        Provides the best quote for swapping between two assets, given the
+        input parameters such as amount, slippage, swap mode, etc.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QuoteRequest"
+      responses:
+        "200":
+          description: Successful quote response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuoteResponse"
+        "400":
+          description: Missing or invalid parameters
+        "500":
+          description: Internal server error
+  /swap:
+    post:
+      operationId: swap
+      summary: Builds swap message
+      description: >
+        Builds swap messages in TON Connect format based on the swap data from `/quote` response.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SwapRequest"
+      responses:
+        "200":
+          description: Successful swap execution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SwapResponse"
+        "400":
+          description: Invalid swap parameters
+        "500":
+          description: Internal server error
+components:
+  schemas:
+    LargeInteger:
+      type: string
+      pattern: "^-?[0-9]+$"
+      description: Integer type represented as a string to avoid precision issues
+    DisplayAsset:
+      type: object
+      description: Metadata details for an asset, including symbol, name, etc.
+      properties:
+        address:
+          type: string
+          description: On-chain address or identifier for the asset
+        name:
+          type: string
+          description: Full name of the asset
+        symbol:
+          type: string
+          description: Symbol of the asset
+        description:
+          type: string
+          description: Description of the asset
+        image:
+          type: string
+          description: URL of the asset's logo
+        decimals:
+          type: integer
+          description: Decimal precision
+        aliased:
+          type: boolean
+          description: Internal field
+        included:
+          type: boolean
+          description: Internal field
+        protocol:
+          type: string
+          description: If empty - it's dedust whitelisted asset, if it's not - it's third party asset
+    QuoteRequest:
+      type: object
+      properties:
+        in_minter:
+          type: string
+          description: Minter address of the token. For ton "native" or empty address can be used.
+          default: "native"
+        out_minter:
+          type: string
+          description: Minter address of the token. For ton "native" or empty address can be used.
+          default: "EQBlqsm144Dq6SjbPI4jjZvA1hqTIP3CvHovbIfW_t-SCALE"
+        amount:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Amount of in tokens
+          default: "100000000000"
+        swap_mode:
+          type: string
+          enum: [exact_in, exact_out]
+          description: Specifies the swap mode (exact_in or exact_out)
+        slippage_bps:
+          type: integer
+          description: Slippage in basis points
+          default: 100
+        protocols:
+          type: array
+          items:
+            type: string
+            enum: [dedust, stonfi_v1, stonfi_v2]
+          description: List of protocol slugs to include
+        exclude_protocols:
+          type: array
+          items:
+            type: string
+          description: List of protocol slugs to exclude
+        only_verified_pools:
+          type: boolean
+          description: Use only pools with verified jettons
+          default: true
+        max_splits:
+          type: integer
+          description: Number of parallel swap routes
+          default: 4
+          minimum: 1
+          maximum: 20
+        max_length:
+          type: integer
+          description: Maximum number of swaps in a single route
+          default: 3
+          minimum: 1
+          maximum: 3
+        min_pool_usd_tvl:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Minimum pool TVL in USD for intermediate pools (64-bit integer)
+          default: "5000"
+        min_economy_bps:
+          type: integer
+          description: Minimum economy (in BPS) to consider routes over a direct swap
+        exclude_volatile_pools:
+          type: boolean
+          description: Exclude pools that have been volatile beyond the specified slippage in the past 5 minutes
+        volatility_bps_to_exclude:
+          type: integer
+          description: Volatility of pools in basis points to exclude (works only if period_to_exclude is set)
+        volatility_period_to_exclude:
+          type: string
+          description: Period to exclude in minutes
+          enum: [1m, 5m, 15m]
+      required:
+        - in_minter
+        - out_minter
+        - amount
+        - swap_mode
+        - slippage_bps
+        - max_splits
+        - max_length
+    QuoteResponse:
+      type: object
+      properties:
+        in_amount:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Final amount of input tokens used (if mode is exact_out, may differ from requested)
+        out_amount:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Final amount of output tokens
+        swap_data:
+          $ref: "#/components/schemas/SwapData"
+        display_data:
+          type: array
+          items:
+            $ref: "#/components/schemas/DisplayRoute"
+          description: Additional data for UI display
+        improvement:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Difference between direct pair swap and the routed swap
+        swap_is_possible:
+          type: boolean
+          description: If swap data is empty and this value is true - it's possible to find route with less strict configuration
+    SwapData:
+      type: object
+      properties:
+        slippage_bps:
+          type: integer
+          description: Slippage in basis points for the overall route
+        routes:
+          type: array
+          description: Array of possible routes (each route is a sequence of steps)
+          items:
+            type: array
+            items:
+              $ref: "#/components/schemas/Step"
+    Step:
+      type: object
+      properties:
+        pool_address:
+          type: string
+        is_stable:
+          type: boolean
+        in_minter:
+          type: string
+          description: Minter address of the token. For ton "native" or empty address can be used.
+        out_minter:
+          type: string
+          description: Minter address of the token. For ton "native" or empty address can be used.
+        in_amount:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Input token amount
+        out_amount:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Output token amount
+        network_fee:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Expected blockchain fee
+        protocol_slug:
+          type: string
+        stonfi_extra_details:
+          $ref: "#/components/schemas/StonfiExtraDetails"
+    StonfiExtraDetails:
+      type: object
+      properties:
+        router:
+          type: string
+        from_router_wallet:
+          type: string
+        to_router_wallet:
+          type: string
+    DisplayRoute:
+      type: object
+      properties:
+        in_percent:
+          type: number
+          description: Percentage of total input allocated to this route (float)
+        network_fee:
+          $ref: "#/components/schemas/LargeInteger"
+          description: Blockchain fee required to execute the transaction (most of the value will be returned back to the user)
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/DisplayStep"
+    DisplayStep:
+      type: object
+      properties:
+        pool_address:
+          type: string
+        in_minter:
+          $ref: "#/components/schemas/DisplayAsset"
+        out_minter:
+          $ref: "#/components/schemas/DisplayAsset"
+        in_amount:
+          $ref: "#/components/schemas/LargeInteger"
+        out_amount:
+          $ref: "#/components/schemas/LargeInteger"
+        network_fee:
+          $ref: "#/components/schemas/LargeInteger"
+        protocol:
+          $ref: "#/components/schemas/DisplayProtocol"
+        volatility_1m:
+          type: number
+          description: Volatility percentage in the last 1 minutes
+        volatility_5m:
+          type: number
+          description: Volatility percentage in the last 5 minutes
+        volatility_10m:
+          type: number
+          description: Volatility percentage in the last 10 minutes
+        volatility_15m:
+          type: number
+          description: Volatility percentage in the last 15 minutes
+    DisplayProtocol:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Name of the protocol
+        slug:
+          type: string
+          description: Slug of the protocol
+        image:
+          type: string
+          description: URL of the protocol's logo
+        website:
+          type: string
+          description: URL of the protocol's website
+    SwapRequest:
+      type: object
+      properties:
+        sender_address:
+          type: string
+          description: The sender's address (must be a valid address).
+        swap_data:
+          $ref: "#/components/schemas/SwapData"
+          description: SwapData from the `/quote` response as is.
+        referral_address:
+          type: string
+          description: Optional referral address. If provided, must be valid. Currently works only for STON.fi v2
+        referral_fee:
+          type: integer
+          description: >
+            Referral fee in basis points (0-100). This field is required if
+            a referral_address is provided.
+          minimum: 0
+          maximum: 100
+        jetton_wallet_state_init:
+          type: string
+          description: Jetton wallet state init. Required for the mintless jettons if the jetton wallet is not deployed
+        custom_payload:
+          type: string
+          description: Custom payload. Required for the mintless jettons if airdrop is not claimed
+      required:
+        - sender_address
+        - swap_data
+
+    SwapResponse:
+      type: object
+      properties:
+        query_id:
+          type: integer
+          format: int64
+          description: Unique identifier for the swap query.
+        transactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Transaction"
+          description: List of swap transactions.
+      required:
+        - query_id
+        - transactions
+
+    Transaction:
+      type: object
+      properties:
+        address:
+          type: string
+          description: The transaction's associated address.
+        amount:
+          $ref: "#/components/schemas/LargeInteger"
+        payload:
+          type: string
+          description: Base64 encoded payload.
+      required:
+        - address
+        - amount
+        - payload
