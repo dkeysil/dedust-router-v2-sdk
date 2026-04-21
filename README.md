@@ -320,3 +320,5 @@ See [examples/README.md](examples/README.md) for detailed documentation.
 - GitHub Issues: Report bugs and request features
 - Documentation: [API Documentation](https://docs.dedust.io)
 - Community: Join the DeDust community for support and discussions
+
+Last updated: 2026-04-21 (Darth v0.2.2 clean-PR smoke test)
