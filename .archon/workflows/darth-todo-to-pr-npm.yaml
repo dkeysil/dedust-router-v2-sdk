@@ -1,0 +1,340 @@
+# Kernel workflow (KERNEL.md §6): carry a single Linear ticket from Todo to a
+# GitHub PR, then write back to Linear. The only workflow Phase 1 ships.
+#
+# Env-var contract (set by darth-factory's spawn.ts; see KERNEL.md §7):
+#   DARTH_LINEAR_ISSUE_ID            — Linear issue uuid (API identity)
+#   DARTH_LINEAR_ISSUE_IDENTIFIER    — human id, e.g. DAR-6
+#   DARTH_LINEAR_ISSUE_URL           — public Linear URL
+#   DARTH_LINEAR_ISSUE_TITLE         — title string
+#   DARTH_LINEAR_ISSUE_DESCRIPTION   — body (possibly empty)
+#   DARTH_LINEAR_PROJECT_SLUG        — kernel-local project slug
+#   DARTH_TARGET_REPO_PATH           — absolute path to the target repo (pre-worktree)
+#   DARTH_ATTEMPT                    — always "1" in kernel
+#   DARTH_LINEAR_STATE_ID_HUMAN_REVIEW — state uuid from §7.7 cache
+#   LINEAR_API_KEY                   — OAuth app-actor bearer token
+#   GITHUB_TOKEN                     — PAT / gh token for git push + PR
+#
+# Archon resolves $USER_MESSAGE (= issue.title, per KERNEL.md §8), $ARTIFACTS_DIR,
+# and $nodeId.output. Anything DARTH_* must be read via shell/bash — it is NOT
+# interpolated into AI prompts by Archon.
+name: darth-todo-to-pr-npm
+description: "Plan → implement → commit → push → open PR → Linear writeback. Phase 1 kernel bar (npm + jest variant)."
+provider: claude
+model: sonnet
+
+nodes:
+  - id: worktree-clean
+    bash: |
+      set -euo pipefail
+      git fetch origin main 1>&2
+      HEAD_SHA=$(git rev-parse HEAD)
+      ORIGIN_SHA=$(git rev-parse origin/main)
+      if [ "$HEAD_SHA" != "$ORIGIN_SHA" ]; then
+        echo "FAIL: worktree HEAD ($HEAD_SHA) != origin/main ($ORIGIN_SHA)" 1>&2
+        echo "This worktree has prior state. Clean it:" 1>&2
+        echo "  git worktree remove --force ~/.archon/worktrees/<repo>/archon/task-archon-linear-$DARTH_LINEAR_ISSUE_IDENTIFIER" 1>&2
+        echo "  git branch -D archon/task-archon-linear-$DARTH_LINEAR_ISSUE_IDENTIFIER" 1>&2
+        exit 1
+      fi
+      # Two sources of expected dirt inside the kernel-owned worktree:
+      #   - Darth syncs workflow YAMLs into .archon/workflows/ before archon
+      #     runs (src/orchestrator/dispatch.ts → syncKernelWorkflows).
+      #   - Archon populates .archon/logs/ and .archon/artifacts/ at runtime.
+      # Neither is ever committed to the target repo, so the whole .archon/
+      # namespace is excluded from the clean check. Dedust-class target repos
+      # that don't pre-create .archon/ get reported as `?? .archon/` (whole
+      # dir untracked); the '^.. \.archon/' pattern covers that too.
+      DIRTY=$(git status --porcelain | grep -vE '^.. \.archon/' || true)
+      if [ -n "$DIRTY" ]; then
+        echo "FAIL: worktree has uncommitted changes" 1>&2
+        printf '%s\n' "$DIRTY" 1>&2
+        exit 1
+      fi
+      printf 'clean'
+    timeout: 30000
+
+  - id: plan
+    model: opus
+    prompt: |
+      You are implementing a Linear ticket in a fresh git worktree of the target repo.
+      The ticket is not in this prompt — read it from environment variables using Bash:
+
+        bash -c 'echo "identifier=$DARTH_LINEAR_ISSUE_IDENTIFIER"; echo "title=$DARTH_LINEAR_ISSUE_TITLE"; echo "---"; echo "$DARTH_LINEAR_ISSUE_DESCRIPTION"'
+
+      Then write a concrete implementation plan to `$ARTIFACTS_DIR/plan.md`:
+        - list every file you will create or edit
+        - describe each change in one or two lines
+        - note any existing code you need to read first
+
+      Also write an executable `$ARTIFACTS_DIR/acceptance.sh` that exits 0 iff the ticket is done. Start with `#!/usr/bin/env bash` and `set -euo pipefail`.
+
+      * Minimum 5 non-comment lines.
+      * Must reference at least one file you plan to create or edit (by path or basename — `test -f path`, `grep 'thing' path`, or similar).
+      * Not a tautology — it should fail against an un-implemented tree. Something like `test -f CHANGELOG.md && grep -q 'Unreleased' CHANGELOG.md && grep -q 'M8' CHANGELOG.md`.
+      * Use `test`, `grep`, `diff`, or any shell tool that gives a meaningful assertion.
+
+      After writing acceptance.sh, run `chmod +x $ARTIFACTS_DIR/acceptance.sh`.
+
+      YAML inspection rule for acceptance.sh:
+        NEVER use `grep -A<N>`, `grep -B<N>`, `grep -C<N>`, or `sed -n 'X,Yp'` to
+        assert structure inside YAML files. Multi-line windowed greps are brittle —
+        node bodies grow and push the target line outside the window, causing silent
+        false failures.
+
+        DON'T: `grep -A5 'id: report' file.yaml | grep -q 'depends_on:.*codex-review'`
+        DO:    `grep -q 'depends_on:.*lint-acceptance' file.yaml`
+
+        Acceptable patterns: single-line `grep -q '...' file.yaml`, or `yq` queries.
+        If you need to assert that two lines coexist in the same file, use two
+        separate single-line grep calls — do NOT combine them with -A/-B windowing.
+
+      Test-authoring rules (applied to plan.md when the ticket adds or edits tests):
+        1. **YAML-fixture tests against linters/validators must include every
+           earlier required node.** If the linter checks `nodeA → nodeB → nodeC`
+           in order and your test expects an error about `nodeC`, the fixture must
+           satisfy the `nodeA` and `nodeB` checks first. Otherwise the linter
+           throws on an earlier check and your regex never sees what you meant to
+           assert. Observed: DAR-18 attempt 1 shipped with a minimal YAML that
+           failed a lint-acceptance check before the linter got to verify-acceptance.
+           When in doubt, copy the real workflow YAML and mutate one property.
+        2. **SQLite CHECK/UNIQUE/PRIMARY KEY constraint changes require a
+           table-rewrite migration** (CREATE TABLE _new, INSERT..SELECT, DROP,
+           ALTER RENAME) guarded by a sqlite_master introspection check for
+           idempotency. `ALTER TABLE ADD COLUMN` cannot modify a CHECK and will
+           silently succeed on fresh DBs while throwing on existing prod DBs at
+           first write. Observed: DAR-19 migration originally didn't rewrite the
+           constraint; first retry_pending write crashed.
+        3. **After adding a new migration, update the `applyAllMigrations` helper
+           in `src/db/sqlite.ts`.** Tests call that helper; forgetting to add
+           your migration means `table has no column named …` errors across
+           many test files. There is one central place to wire it.
+
+      Both `plan.md` and `acceptance.sh` must be written before you exit. The acceptance script will be run by a later gate node.
+
+      Do NOT write code yet. Plan only. Keep it under ~400 words.
+      End the plan file with a line `READY`.
+
+      Do NOT run `bun run typecheck` or `bun run test` yourself — these are separate gate nodes. Running them here wastes context.
+    allowed_tools: [Bash, Read, Write, Glob, Grep]
+    depends_on: [worktree-clean]
+    idle_timeout: 300000
+
+  - id: lint-acceptance
+    depends_on: [plan]
+    timeout: 120000
+    bash: |
+      set -euo pipefail
+      ACCEPT="$ARTIFACTS_DIR/acceptance.sh"
+      test -f "$ACCEPT" || { echo "plan did not emit acceptance.sh"; exit 1; }
+
+      # 1. Syntactic validity.
+      bash -n "$ACCEPT" || { echo "acceptance.sh has a bash syntax error"; exit 1; }
+
+      # 2. Negative smoke — the script MUST fail against an un-implemented tree.
+      #    Stash all worktree changes, run the script, confirm exit != 0, restore.
+      STASH_MSG="lint-acceptance-smoke-$(date +%s)"
+      if git stash push --include-untracked -m "$STASH_MSG" > /dev/null 2>&1; then
+        STASHED=1
+      else
+        STASHED=0
+      fi
+
+      PASS=0
+      if bash "$ACCEPT" > /dev/null 2>&1; then
+        PASS=1
+      fi
+
+      if [ "$STASHED" -eq 1 ]; then
+        git stash pop > /dev/null 2>&1 || true
+      fi
+
+      if [ "$PASS" -eq 1 ]; then
+        echo "acceptance.sh passes against an un-implemented worktree — it is a tautology."
+        echo "Revise the script so it references a specific change that would be absent before implementation."
+        exit 1
+      fi
+
+      echo "lint-acceptance: acceptance.sh is syntactically valid and fails against un-implemented tree."
+
+  - id: implement
+    model: opus
+    prompt: |
+      Read the plan at `$ARTIFACTS_DIR/plan.md` and execute it in the current
+      working directory (a git worktree of the target repo).
+
+      Rules:
+        - Make only the changes described in the plan.
+        - Do NOT run `git add`, `git commit`, or `git push` — a later node handles that.
+        - Do NOT modify `.archon/` or `KERNEL.md` or `SPEC.md`.
+        - If the plan is wrong or incomplete, fix the files anyway — err on the side of shipping something useful for the ticket.
+      When done, print a one-line summary of what changed.
+    allowed_tools: [Bash, Read, Write, Edit, Glob, Grep]
+    depends_on: [plan, lint-acceptance]
+    idle_timeout: 1800000
+
+  - id: simplify
+    depends_on: [implement]
+    allowed_tools: [Agent, Bash, Read, Edit, Glob, Grep]
+    idle_timeout: 900000
+    prompt: |
+      Use the /simplify command to improve the codebase.
+
+  - id: install-deps
+    bash: npm ci
+    depends_on: [simplify]
+    timeout: 300000
+
+  - id: verify-types
+    bash: npm run type-check
+    depends_on: [install-deps]
+    timeout: 120000
+
+  - id: verify-tests
+    bash: npm test
+    depends_on: [verify-types]
+    timeout: 600000
+
+  - id: verify-acceptance
+    depends_on: [verify-tests]
+    timeout: 300000
+    bash: |
+      set -euo pipefail
+      ACCEPT="$ARTIFACTS_DIR/acceptance.sh"
+      test -f "$ACCEPT" || { echo "FAIL: plan did not emit acceptance.sh" 1>&2; exit 1; }
+
+      NONCOMMENT=$(grep -cvE '^\s*(#|$)' "$ACCEPT" || true)
+      [ "$NONCOMMENT" -ge 5 ] || { echo "FAIL: acceptance.sh is too short ($NONCOMMENT < 5 non-comment lines)" 1>&2; exit 1; }
+
+      # verify-acceptance runs before commit-push, so implement's changes are
+      # still uncommitted. Cover modified + staged + untracked files — the union
+      # of every file the plan might expect acceptance.sh to reference.
+      CHANGED=$({
+        git diff --name-only
+        git diff --name-only --cached
+        git ls-files --others --exclude-standard
+      } | sort -u | xargs -I{} basename {} | sort -u)
+      [ -n "$CHANGED" ] || { echo "FAIL: no changed files vs origin/main" 1>&2; exit 1; }
+      HITS=0
+      for f in $CHANGED; do
+        if grep -qF "$f" "$ACCEPT"; then HITS=$((HITS+1)); fi
+      done
+      [ "$HITS" -ge 1 ] || { echo "FAIL: acceptance.sh references none of the changed files: $CHANGED" 1>&2; exit 1; }
+
+      bash "$ACCEPT"
+      printf 'acceptance ok'
+
+  - id: commit-push
+    bash: |
+      set -euo pipefail
+      : "${DARTH_LINEAR_ISSUE_IDENTIFIER:?missing DARTH_LINEAR_ISSUE_IDENTIFIER}"
+      : "${DARTH_LINEAR_ISSUE_TITLE:?missing DARTH_LINEAR_ISSUE_TITLE}"
+
+      # All git noise → stderr so stdout is only the branch name.
+      {
+        git add -A
+        if git diff --cached --quiet; then
+          echo "FAIL: implement node produced no changes"
+          exit 1
+        fi
+        git -c user.name="Darth" -c user.email="darth@darth-factory.local" \
+          commit -m "${DARTH_LINEAR_ISSUE_IDENTIFIER}: ${DARTH_LINEAR_ISSUE_TITLE}"
+      } 1>&2
+
+      BRANCH=$(git rev-parse --abbrev-ref HEAD)
+      git push -u origin "$BRANCH" 1>&2
+      printf '%s' "$BRANCH"
+    depends_on: [verify-acceptance]
+    timeout: 120000
+
+  - id: open-pr
+    bash: |
+      set -euo pipefail
+      : "${GITHUB_TOKEN:?missing GITHUB_TOKEN}"
+      : "${DARTH_LINEAR_ISSUE_IDENTIFIER:?missing DARTH_LINEAR_ISSUE_IDENTIFIER}"
+      : "${DARTH_LINEAR_ISSUE_TITLE:?missing DARTH_LINEAR_ISSUE_TITLE}"
+      : "${DARTH_LINEAR_ISSUE_URL:?missing DARTH_LINEAR_ISSUE_URL}"
+
+      BRANCH='$commit-push.output'
+      TITLE="${DARTH_LINEAR_ISSUE_IDENTIFIER}: ${DARTH_LINEAR_ISSUE_TITLE}"
+
+      # PR body mirrors the Linear ticket so reviewers don't need to click through.
+      BODY=$(printf 'Linear: %s\n\n---\n\n### %s — %s\n\n%s\n\n---\n\nOpened by Darth Factory (kernel workflow `darth-todo-to-pr`).' \
+        "$DARTH_LINEAR_ISSUE_URL" \
+        "$DARTH_LINEAR_ISSUE_IDENTIFIER" \
+        "$DARTH_LINEAR_ISSUE_TITLE" \
+        "$DARTH_LINEAR_ISSUE_DESCRIPTION")
+
+      # Capture full output, extract the URL (gh prints it, usually as last line).
+      RAW=$(gh pr create --title "$TITLE" --body "$BODY" --base main --head "$BRANCH" 2>&1)
+      echo "$RAW" 1>&2
+      URL=$(printf '%s\n' "$RAW" | grep -oE 'https://github.com/[^[:space:]]+/pull/[0-9]+' | tail -1)
+      if [ -z "$URL" ]; then
+        echo "FAIL: could not parse PR URL from gh output" 1>&2
+        exit 1
+      fi
+      printf '%s' "$URL"
+    depends_on: [commit-push]
+    timeout: 120000
+
+  - id: codex-review
+    depends_on: [open-pr]
+    timeout: 600000
+    bash: |
+      set -euo pipefail
+      : "${GITHUB_TOKEN:?missing GITHUB_TOKEN}"
+      PR_URL='$open-pr.output'
+      REVIEW_FILE="$ARTIFACTS_DIR/codex-review.md"
+      if ! codex exec review --base main -s read-only -o "$REVIEW_FILE" \
+           "Review this diff for bugs, correctness issues, and missed edge cases. Keep feedback concrete and actionable. Skip stylistic nits; /simplify ran already." 1>&2; then
+        printf 'Codex review failed; skipping advisory.' > "$REVIEW_FILE"
+      fi
+      BODY=$(printf '## Codex Review (advisory)\n\n%s\n\n---\n_Generated by Darth Factory; merge decision remains human._' "$(cat "$REVIEW_FILE")")
+      gh pr comment "$PR_URL" --body "$BODY" 1>&2
+      printf 'reviewed %s' "$PR_URL"
+
+  - id: report
+    bash: |
+      set -euo pipefail
+      : "${LINEAR_API_KEY:?missing LINEAR_API_KEY}"
+      : "${DARTH_LINEAR_ISSUE_ID:?missing DARTH_LINEAR_ISSUE_ID}"
+      : "${DARTH_LINEAR_STATE_ID_HUMAN_REVIEW:?missing DARTH_LINEAR_STATE_ID_HUMAN_REVIEW}"
+
+      PR_URL='$open-pr.output'
+      ISSUE_ID="$DARTH_LINEAR_ISSUE_ID"
+      STATE_ID="$DARTH_LINEAR_STATE_ID_HUMAN_REVIEW"
+
+      # 1. Comment with PR URL.
+      COMMENT_PAYLOAD=$(jq -n \
+        --arg id  "$ISSUE_ID" \
+        --arg url "$PR_URL" \
+        '{query: "mutation ($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id } } }",
+          variables: {input: {issueId: $id, body: ("PR opened: " + $url)}}}')
+      COMMENT_RES=$(curl -sSfL https://api.linear.app/graphql \
+        -H "Authorization: Bearer $LINEAR_API_KEY" \
+        -H "Content-Type: application/json" \
+        -d "$COMMENT_PAYLOAD")
+      echo "linear.comment_response: $COMMENT_RES" 1>&2
+      echo "$COMMENT_RES" | jq -e '.data.commentCreate.success == true' > /dev/null || {
+        echo "FAIL: commentCreate did not return success=true" 1>&2
+        exit 1
+      }
+
+      # 2. Move state to Human Review.
+      MOVE_PAYLOAD=$(jq -n \
+        --arg id "$ISSUE_ID" \
+        --arg stateId "$STATE_ID" \
+        '{query: "mutation ($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { id state { name } } } }",
+          variables: {id: $id, input: {stateId: $stateId}}}')
+      MOVE_RES=$(curl -sSfL https://api.linear.app/graphql \
+        -H "Authorization: Bearer $LINEAR_API_KEY" \
+        -H "Content-Type: application/json" \
+        -d "$MOVE_PAYLOAD")
+      echo "linear.issue_update_response: $MOVE_RES" 1>&2
+      echo "$MOVE_RES" | jq -e '.data.issueUpdate.success == true' > /dev/null || {
+        echo "FAIL: issueUpdate did not return success=true" 1>&2
+        exit 1
+      }
+
+      printf 'reported pr=%s state=Human Review' "$PR_URL"
+    depends_on: [codex-review]
+    timeout: 60000
